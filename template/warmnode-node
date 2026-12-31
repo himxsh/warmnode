@@ -46,6 +46,8 @@ onexit() { kill -TERM ${K3S_PID:-} ${CTD_PID:-} 2>/dev/null; }
 trap onterm TERM INT
 trap onexit EXIT
 
+# k3s ships its own ctr, which looks for k3s's socket unless told otherwise.
+export CONTAINERD_ADDRESS=/run/containerd/containerd.sock
 containerd --config "$ROOT/etc/warmnode/containerd.toml" &
 CTD_PID=$!
 
