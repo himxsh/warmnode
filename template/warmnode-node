@@ -1,0 +1,152 @@
+#!/bin/sh
+# warmnode-node: main process of the microVM. It boots containerd, waits for
+# this fork's identity, then runs the k3s agent. Nothing fork-specific may
+# happen before the identity file appears: the template's disk and /run are
+# shared by every copy.
+set -u
+
+ROOT=${WARMNODE_ROOT-}
+R=$ROOT/run/warmnode
+log() { printf 'warmnode-node: %s\n' "$*" >&2; }
+die() {
+	log "$*"
+	exit 1
+}
+
+getval() { # file key -> value on stdout
+	[ -f "$1" ] || return 1
+	while IFS= read -r gline; do
+		case $gline in
+		"$2="*) printf '%s' "${gline#*=}"; return 0 ;;
+		esac
+	done <"$1"
+	return 1
+}
+
+# cgroup2 for containerd and kubelet; no kernel modules are loaded.
+cg=$ROOT/sys/fs/cgroup
+if [ ! -f "$cg/cgroup.controllers" ]; then
+	mkdir -p "$cg" || die "cannot create $cg"
+	mount -t cgroup2 none "$cg" || die "cannot mount cgroup2 on $cg"
+fi
+if [ -w "$cg/cgroup.subtree_control" ]; then
+	printf '+cpu +cpuset +io +memory +pids' >"$cg/cgroup.subtree_control" 2>/dev/null || true
+fi
+mount --make-rshared "$ROOT/" || die "cannot make / rshared"
+
+mkdir -p "$R" && chmod 700 "$R" || die "cannot create $R"
+
+CTD_PID=
+K3S_PID=
+onterm() {
+	kill -TERM ${K3S_PID:-} ${CTD_PID:-} 2>/dev/null
+	[ -n "${K3S_PID:-}" ] || exit 143
+}
+onexit() { kill -TERM ${K3S_PID:-} ${CTD_PID:-} 2>/dev/null; }
+trap onterm TERM INT
+trap onexit EXIT
+
+containerd --config "$ROOT/etc/warmnode/containerd.toml" &
+CTD_PID=$!
+
+i=0
+while ! ctr version >/dev/null 2>&1; do
+	kill -0 "$CTD_PID" 2>/dev/null || die "containerd exited before answering"
+	i=$((i + 1))
+	[ "$i" -ge 600 ] && die "containerd did not answer within 60s"
+	sleep 0.1
+done
+
+stamps=$ROOT/var/lib/warmnode/imported
+mkdir -p "$stamps" || die "cannot create $stamps"
+for tar in "$ROOT"/var/lib/warmnode/images/*.tar; do
+	[ -f "$tar" ] || continue
+	stamp=$stamps/$(basename "$tar").stamp
+	[ -f "$stamp" ] && continue
+	ctr --namespace k8s.io images import "$tar" >/dev/null || die "cannot import $tar"
+	: >"$stamp" || die "cannot write $stamp"
+done
+
+up=0
+if [ -r "$ROOT/proc/uptime" ]; then
+	read -r up _ <"$ROOT/proc/uptime" || true
+elif [ -r /proc/uptime ]; then
+	read -r up _ </proc/uptime || true
+fi
+printf '%s\n' "${up:-0}" >"$R/ready" || die "cannot write $R/ready"
+
+# Identity has arrived by now; everything from here on is per-fork.
+idf=$R/identity
+while [ ! -e "$idf" ]; do sleep 0.05; done
+
+for f in "$ROOT/etc/rancher/node/password" \
+	"$ROOT/var/lib/rancher/k3s/agent/client-kubelet.crt" \
+	"$ROOT/var/lib/rancher/k3s/agent/client-kubelet.key"; do
+	if [ -e "$f" ]; then
+		log "refusing to join: k3s agent state already exists at $f"
+		exit 1
+	fi
+done
+
+SLOT=$(getval "$idf" SLOT) || SLOT=
+NODE_NAME=$(getval "$idf" NODE_NAME) || NODE_NAME=
+PROVIDER_ID=$(getval "$idf" PROVIDER_ID) || PROVIDER_ID=
+SERVER=$(getval "$idf" SERVER) || SERVER=
+TOKEN=$(getval "$idf" TOKEN) || TOKEN=
+LABELS=$(getval "$idf" LABELS) || LABELS=
+[ -n "$NODE_NAME" ] || die "identity has no NODE_NAME"
+[ -n "$PROVIDER_ID" ] || die "identity has no PROVIDER_ID"
+[ -n "$SERVER" ] || die "identity has no SERVER"
+[ -n "$TOKEN" ] || die "identity has no TOKEN"
+
+uuidf=$ROOT/proc/sys/kernel/random/uuid
+if [ -r "$uuidf" ]; then
+	uuid=$(cat "$uuidf") || die "cannot read $uuidf"
+elif [ -r /proc/sys/kernel/random/uuid ]; then
+	uuid=$(cat /proc/sys/kernel/random/uuid) || die "cannot read kernel uuid"
+else
+	die "no kernel uuid source"
+fi
+mid=$(printf '%s' "$uuid" | tr -d '-')
+case $mid in
+*[!0-9a-f]*) die "kernel uuid is not hex" ;;
+esac
+[ ${#mid} -eq 32 ] || die "kernel uuid is not 32 hex characters"
+printf '%s\n' "$mid" >"$ROOT/etc/machine-id" || die "cannot write /etc/machine-id"
+if [ -e "$ROOT/var/lib/dbus/machine-id" ]; then
+	printf '%s\n' "$mid" >"$ROOT/var/lib/dbus/machine-id" || die "cannot write dbus machine-id"
+fi
+
+(umask 077; printf '%s' "$TOKEN" >"$R/token") || die "cannot write $R/token"
+chmod 600 "$R/token" || die "cannot chmod $R/token"
+
+set -- agent --server "$SERVER" --token-file "$R/token" --node-name "$NODE_NAME" \
+	--container-runtime-endpoint unix:///run/containerd/containerd.sock \
+	--kubelet-arg="provider-id=$PROVIDER_ID"
+if [ -n "$LABELS" ]; then
+	rest=$LABELS,
+	while [ -n "$rest" ]; do
+		label=${rest%%,*}
+		rest=${rest#*,}
+		[ -z "$label" ] || set -- "$@" --node-label "$label"
+	done
+fi
+k3s "$@" &
+K3S_PID=$!
+
+crt=$ROOT/var/lib/rancher/k3s/agent/client-kubelet.crt
+kc=$ROOT/var/lib/rancher/k3s/agent/kubelet.kubeconfig
+joined=0
+while kill -0 "$K3S_PID" 2>/dev/null; do
+	if [ "$joined" -eq 0 ] && [ -f "$crt" ] && [ -f "$kc" ] &&
+		k3s kubectl --kubeconfig "$kc" get node "$NODE_NAME" >/dev/null 2>&1; then
+		rm -f "$idf" "$R/token"
+		joined=1
+	fi
+	sleep 0.5 # each check starts a kubectl: do not take CPU from the join
+done
+rc=0
+wait "$K3S_PID" || rc=$?
+kill -TERM "$CTD_PID" 2>/dev/null
+wait "$CTD_PID" 2>/dev/null
+exit "$rc"

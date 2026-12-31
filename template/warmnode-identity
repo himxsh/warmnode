@@ -1,0 +1,117 @@
+#!/bin/sh
+# warmnode-identity: read one fork's identity from stdin and claim it.
+# Values are taken verbatim; nothing read here is ever evaluated.
+set -u
+
+ROOT=${WARMNODE_ROOT-}
+R=$ROOT/run/warmnode
+err() { printf 'warmnode-identity: %s\n' "$*" >&2; }
+
+getval() { # file key -> value on stdout
+	[ -f "$1" ] || return 1
+	while IFS= read -r gline; do
+		case $gline in
+		"$2="*) printf '%s' "${gline#*=}"; return 0 ;;
+		esac
+	done <"$1"
+	return 1
+}
+
+put() { # path content: atomic replace, mode 0600
+	tmp=$R/.warmnode.$$
+	(umask 077; printf '%s' "$2" >"$tmp") || { err "cannot write $1"; return 1; }
+	chmod 600 "$tmp" || { err "cannot chmod $1"; return 1; }
+	mv -f "$tmp" "$1" || { err "cannot replace $1"; return 1; }
+}
+
+SLOT= NODE_NAME= PROVIDER_ID= SERVER= TOKEN= LABELS=
+while IFS= read -r line || [ -n "$line" ]; do
+	[ -n "$line" ] || continue
+	key=${line%%=*}
+	val=${line#*=}
+	if [ "$key" = "$line" ]; then
+		err "malformed line (want KEY=value)"
+		exit 2
+	fi
+	case $key in
+	SLOT) SLOT=$val ;;
+	NODE_NAME) NODE_NAME=$val ;;
+	PROVIDER_ID) PROVIDER_ID=$val ;;
+	SERVER) SERVER=$val ;;
+	TOKEN) TOKEN=$val ;;
+	LABELS) LABELS=$val ;;
+	*)
+		err "unknown key: $key"
+		exit 2
+		;;
+	esac
+done
+
+[ -n "$SLOT" ] || {
+	err "missing SLOT"
+	exit 2
+}
+[ -n "$NODE_NAME" ] || {
+	err "missing NODE_NAME"
+	exit 2
+}
+[ -n "$PROVIDER_ID" ] || {
+	err "missing PROVIDER_ID"
+	exit 2
+}
+[ -n "$SERVER" ] || {
+	err "missing SERVER"
+	exit 2
+}
+[ -n "$TOKEN" ] || {
+	err "missing TOKEN"
+	exit 2
+}
+case $NODE_NAME in
+'' | *[!a-z0-9-]*)
+	err "NODE_NAME must match [a-z0-9-]+"
+	exit 2
+	;;
+esac
+
+[ -f "$R/ready" ] || {
+	err "not ready: $R/ready is missing"
+	exit 4
+}
+
+idf=$R/identity
+cf=$R/claimed
+cslot= cname=
+if [ -f "$cf" ]; then
+	cslot=$(getval "$cf" SLOT) || cslot=
+	cname=$(getval "$cf" NODE_NAME) || cname=
+elif [ -f "$idf" ]; then
+	# A first call died between the two writes: only finish the claim.
+	cslot=$(getval "$idf" SLOT) || cslot=
+	cname=$(getval "$idf" NODE_NAME) || cname=
+	if [ "$cslot" = "$SLOT" ] && [ "$cname" = "$NODE_NAME" ]; then
+		put "$cf" "SLOT=$SLOT
+NODE_NAME=$NODE_NAME
+" || exit 1
+		exit 0
+	fi
+fi
+if [ -n "$cslot$cname" ]; then
+	if [ "$cslot" = "$SLOT" ] && [ "$cname" = "$NODE_NAME" ]; then
+		exit 0
+	fi
+	err "already claimed by slot '$cslot' node '$cname'"
+	exit 3
+fi
+
+put "$idf" "SLOT=$SLOT
+NODE_NAME=$NODE_NAME
+PROVIDER_ID=$PROVIDER_ID
+SERVER=$SERVER
+TOKEN=$TOKEN
+LABELS=$LABELS
+" || exit 1
+put "$cf" "SLOT=$SLOT
+NODE_NAME=$NODE_NAME
+" || exit 1
+exit 0
