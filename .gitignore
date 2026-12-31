@@ -1,0 +1,8 @@
+# cluster keys and the operator API key
+.virtax-state/
+cluster.toml
+kubeconfig*
+*.pem
+*.key
+.env
+/bin/
