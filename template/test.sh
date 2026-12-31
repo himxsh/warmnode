@@ -59,10 +59,7 @@ cat >"$STUBS/k3s" <<'EOF'
 #!/bin/sh
 case ${1-} in
 version) exit 0 ;;
-kubectl)
-	printf '%s\n' "$*" >>"$STUB/kubectl"
-	exit 0
-	;;
+kubectl) exit 1 ;; # as in the real image
 esac
 printf '%s\n' "$@" >"$STUB/k3s.argv"
 f=$STUB_ROOT/run/warmnode/token
@@ -75,6 +72,11 @@ mkdir -p "$a"
 : >"$a/client-kubelet.crt"
 : >"$a/kubelet.kubeconfig"
 sleep 1.5 # longer than the 0.5 s between checks for a join
+exit 0
+EOF
+cat >"$STUBS/kubectl" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"$STUB/kubectl"
 exit 0
 EOF
 chmod +x "$STUBS"/*

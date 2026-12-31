@@ -21,7 +21,7 @@ finish() {
 	rc=$?
 	if [ $rc -ne 0 ]; then
 		$K get nodes,pods -A -o wide 2>&1 || true
-		for i in $nodes; do echo "--- wn-node-$i"; docker logs --tail 40 "wn-node-$i" 2>&1 || true; done
+		for i in $nodes; do echo "--- wn-node-$i"; docker logs "wn-node-$i" 2>&1 | grep -E '^warmnode|level=(error|fatal)|^E' | cut -c1-300 | tail -40; done
 	fi
 	[ -n "${KEEP:-}" ] || clean
 	exit $rc

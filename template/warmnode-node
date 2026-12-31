@@ -139,11 +139,17 @@ K3S_PID=$!
 crt=$ROOT/var/lib/rancher/k3s/agent/client-kubelet.crt
 kc=$ROOT/var/lib/rancher/k3s/agent/kubelet.kubeconfig
 joined=0
+tries=0
 while kill -0 "$K3S_PID" 2>/dev/null; do
-	if [ "$joined" -eq 0 ] && [ -f "$crt" ] && [ -f "$kc" ] &&
-		k3s kubectl --kubeconfig "$kc" get node "$NODE_NAME" >/dev/null 2>&1; then
-		rm -f "$idf" "$R/token"
-		joined=1
+	if [ "$joined" -eq 0 ] && [ -f "$crt" ] && [ -f "$kc" ]; then
+		# "kubectl", not "k3s kubectl": the image's k3s has no wrapper for that.
+		if err=$(kubectl --kubeconfig "$kc" get node "$NODE_NAME" 2>&1 >/dev/null); then
+			rm -f "$idf" "$R/token"
+			joined=1
+		else
+			tries=$((tries + 1))
+			[ $((tries % 20)) -ne 0 ] || log "not joined yet: $err"
+		fi
 	fi
 	sleep 0.5 # each check starts a kubectl: do not take CPU from the join
 done
