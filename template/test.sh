@@ -74,7 +74,7 @@ a=$STUB_ROOT/var/lib/rancher/k3s/agent
 mkdir -p "$a"
 : >"$a/client-kubelet.crt"
 : >"$a/kubelet.kubeconfig"
-sleep 0.3
+sleep 1.5 # longer than the 0.5 s between checks for a join
 exit 0
 EOF
 chmod +x "$STUBS"/*
