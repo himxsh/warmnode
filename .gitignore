@@ -6,3 +6,4 @@ kubeconfig*
 *.key
 .env
 /bin/
+template/images/

@@ -14,3 +14,10 @@ jobs:
       - run: go vet ./...
       - run: go test -race ./...
       - run: sh template/test.sh
+  k3s:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: template/build.sh warmnode-node:e2e
+      - run: e2e/identity.sh

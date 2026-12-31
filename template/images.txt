@@ -1,0 +1,2 @@
+docker.io/rancher/mirrored-pause:3.10.2
+docker.io/library/busybox:1.37
