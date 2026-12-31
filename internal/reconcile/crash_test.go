@@ -26,15 +26,17 @@ const (
 	secDel   = "delete secrets"
 )
 
-// killer stands in for a dead process: at the Nth virtax call (or Kubernetes
-// write, when kube is set) that call and every later one fail, the context dies
-// and Kubernetes writes fail too.
+// killer stands in for a dead process: at the Nth call of one operation (a
+// virtax call, or a Kubernetes write when kube is set) that call and every later
+// one of any kind fail, the context dies and Kubernetes writes fail too.
+// It counts one operation, not all of them: slots are handled concurrently, so
+// the Nth call overall is not the same call in every run.
 type killer struct {
 	mu            sync.Mutex
 	target, calls int // target 0 means no crash armed
 	fired, writes bool
-	kube, active  bool            // kube: count writes; active: a reconciler runs
-	ops           map[string]bool // ops a crash landed on
+	kube, active  bool   // kube: count writes; active: a reconciler runs
+	op            string // the operation to crash at
 	cancel        context.CancelFunc
 	tmu           sync.Mutex // serialises the reactor's read-check-write
 }
@@ -42,7 +44,7 @@ type killer struct {
 func (k *killer) call(op string) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	return k.count(op, !k.kube, "call")
+	return k.count(op, !k.kube)
 }
 
 // write is call for a Kubernetes write: only writes made while a reconciler
@@ -50,23 +52,23 @@ func (k *killer) call(op string) error {
 func (k *killer) write(op string) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	return k.count(op, k.kube && k.active, "write")
+	return k.count(op, k.kube && k.active)
 }
 
-// count kills at the Nth counted op; uncounted ops only fail once dead.
-func (k *killer) count(op string, counted bool, what string) error {
+// count kills at the Nth call of k.op; other calls only fail once dead.
+func (k *killer) count(op string, counted bool) error {
 	if k.target == 0 {
 		return nil
 	}
-	if counted {
+	if counted && op == k.op {
 		k.calls++
 		if !k.fired && k.calls >= k.target {
-			k.fired, k.writes, k.ops[op] = true, true, true
+			k.fired, k.writes = true, true
 			k.cancel()
 		}
 	}
 	if k.fired {
-		return fmt.Errorf("killed at %s %s %d", op, what, k.calls)
+		return fmt.Errorf("killed at %s %d, now in %s", k.op, k.calls, op)
 	}
 	return nil
 }
@@ -184,7 +186,7 @@ func newCrashEnv(t *testing.T, kill *killer, before, kube bool) *crashEnv {
 		f.virt.After = kill.call // die after it was applied
 	}
 	f.kube.PrependReactor("*", "*", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		return kill.react(f, before, action)
+		return kill.react(f, !before, action)
 	})
 	e := &crashEnv{t: t, f: f, kill: kill}
 	e.ctx, e.cancel = context.WithCancel(context.Background())
@@ -314,58 +316,33 @@ func (e *crashEnv) run(n int) {
 }
 
 func TestCrashSweep(t *testing.T) {
-	hits := map[string]bool{}
-	for _, tc := range []struct {
-		mode   string
-		before bool
-	}{{"not applied", true}, {"applied", false}} {
-		for n := 1; ; n++ {
-			kill := &killer{ops: map[string]bool{}}
-			ok := t.Run(fmt.Sprintf("%s/N=%d", tc.mode, n), func(t *testing.T) {
-				newCrashEnv(t, kill, tc.before, false).run(n)
-			})
-			if !ok {
-				return
-			}
-			for op := range kill.ops {
-				hits[op] = true
-			}
-			if !kill.crashed() {
-				break // a run survived: every call has now been crashed after
-			}
-		}
-	}
-	for _, op := range []string{"CopyDisk", "CreateMachine", "Exec", "StopMachine", "RemoveMachine", "RemoveDisk"} {
-		if !hits[op] {
-			t.Errorf("the sweep never crashed at %s", op)
-		}
-	}
+	sweep(t, false, "CopyDisk", "CreateMachine", "Exec", "StopMachine", "RemoveMachine", "RemoveDisk")
 }
 
 func TestCrashSweepKubernetesWrites(t *testing.T) {
-	for _, tc := range []struct {
-		mode   string
-		before bool
-	}{{"not applied", true}, {"applied", false}} {
-		seen := map[string]bool{}
-		for n := 1; ; n++ {
-			kill := &killer{ops: map[string]bool{}}
-			ok := t.Run(fmt.Sprintf("%s-writes/N=%d", tc.mode, n), func(t *testing.T) {
-				newCrashEnv(t, kill, tc.before, true).run(n)
-			})
-			if !ok {
-				return
-			}
-			for op := range kill.ops {
-				seen[op] = true
-			}
-			if !kill.crashed() {
-				break // a run survived: every write has now been crashed after
-			}
-		}
-		for _, op := range []string{cmUpdate, nodeDel, secDel} {
-			if !seen[op] {
-				t.Errorf("%s: the sweep never crashed at %s", tc.mode, op)
+	sweep(t, true, cmUpdate, nodeDel, secDel)
+}
+
+// sweep crashes at the first, second, ... call of every operation, both before
+// and after the call takes effect, until a run finishes without reaching it.
+func sweep(t *testing.T, kube bool, ops ...string) {
+	for _, before := range []bool{true, false} {
+		mode := map[bool]string{true: "not applied", false: "applied"}[before]
+		for _, op := range ops {
+			for n := 1; ; n++ {
+				kill := &killer{op: op}
+				ok := t.Run(fmt.Sprintf("%s/%s/N=%d", mode, op, n), func(t *testing.T) {
+					newCrashEnv(t, kill, before, kube).run(n)
+				})
+				if !ok {
+					return
+				}
+				if !kill.crashed() {
+					if n == 1 {
+						t.Errorf("%s: the sweep never crashed at %s", mode, op)
+					}
+					break
+				}
 			}
 		}
 	}
